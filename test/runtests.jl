@@ -18,5 +18,6 @@ using CSV, DataFrames, ForwardDiff, JLD2, MAT, Plots, ReverseDiff
     include("struct_solution.jl")
     include("sparsity.jl")
     include("problem.jl")
+    include("status.jl")
     include("real_fmu.jl")
 end
