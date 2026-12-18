@@ -3,7 +3,7 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 #
 
-import SciMLBase: ODEFunction, ODEProblem, RightRootFind
+import SciMLBase: ODEFunction, ODEProblem, RightRootFind, DiscreteCallback
 import DiffEqCallbacks:
     FunctionCallingCallback,
     VectorContinuousCallback,
@@ -108,6 +108,14 @@ function setupCallbacks(
     hasInputs = (length(inputValueReferences) > 0)
     showProgress = false # [ToDo]
     cbs = []
+
+    # terminates the simulation after a step, if the FMU returned an error (or a discard that can't be handled)
+    failureCb = DiscreteCallback(
+        (u, t, integrator) -> c.termSim || !isContinuousTimeMode(c),
+        (integrator) -> terminateOnFailure!(c, integrator, "solve(...)");
+        save_positions = (false, false),
+    )
+    push!(cbs, failureCb)
 
     if c.fmu.hasTimeEvents && c.fmu.executionConfig.handleTimeEvents
         timeEventCb = IterativeCallback(

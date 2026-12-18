@@ -11,9 +11,73 @@ else
     SciMLBase.u_modified!
 end
 
+# Error handling during solving, see FMISpec2.0.4[p.19] (2.1.3) and FMISpec3.0 (2.2.4):
+# - `fmiXError`: The simulation cannot be continued, it is terminated (`terminateOnFailure!`).
+# - `fmiXDiscard`: The FMU is in the same state as before the call, it is recommended to repeat the
+#   step with a smaller step size (`discarded`, used for the right-hand side). If this is not possible
+#   (discard while handling a callback, where the step is already accepted), the simulation is terminated.
+# The flag `c.termSim` is set by FMIImport if a FMU function returns `fmiXDiscard` or worse.
+
+"""
+    discarded(evaluate, c::FMUInstance)
+
+Runs `evaluate()` (the evaluation of the FMU as part of the right-hand side of the ODE) and returns
+`true`, if the FMU discarded the evaluation (status `fmiXDiscard`). In this case, the right-hand side
+must return `NaN`, so that adaptive solvers reject the step and repeat it with a smaller step size
+(solvers without step size control stop with return code `Unstable`).
+"""
+function discarded(evaluate, c::FMUInstance)
+    termSim = c.termSim
+    c.termSim = false
+    evaluate()
+    if c.termSim && isContinuousTimeMode(c)
+        # discard: The FMU is in the same state as before the call, the step can be repeated
+        c.termSim = termSim
+        return true
+    end
+    c.termSim = c.termSim || termSim
+    return false
+end
+
+"""
+    terminateOnFailure!(c::FMUInstance, integrator, caller::String)
+
+Terminates the integration if the FMU cannot be evaluated any further, this is if a FMU function
+returned `fmiXDiscard` or `fmiXError` outside of the right-hand side (`c.termSim`) or if the FMU
+is not in continuous time mode anymore (after an error).
+Returns `true` if the simulation is terminated, the calling callback must return immediately then.
+The solve finishes with return code `Terminated`, so the solution has `success = false`.
+"""
+function terminateOnFailure!(c::FMUInstance, integrator, caller::String)
+    if !c.termSim && isContinuousTimeMode(c)
+        return false
+    end
+
+    if integrator.sol.retcode != SciMLBase.ReturnCode.Terminated
+        logError(
+            c.fmu,
+            "$(caller): Terminating simulation at t=$(unsense(integrator.t))s, because the FMU returned a discard or error status (solution has `success=false`).\n" *
+            "If the FMU printed no message, check that the FMU message printing is enabled (tool dependent, selected during export) and see https://juliafmi.github.io/FMI.jl/dev/features/#Debugging-/-Logging",
+        )
+        SciMLBase.terminate!(integrator)
+    end
+
+    return true
+end
+
 # returns the event indicators for an FMU
 function condition(c::FMUInstance, out, x, t, integrator, inputFunction)
+    if terminateOnFailure!(c, integrator, "condition(...)")
+        out .= 1.0 # no event
+        return nothing
+    end
+
     condition!(c, out, x, t, inputFunction)
+
+    # the event indicators are undefined if the FMU discarded, the step is already done
+    if terminateOnFailure!(c, integrator, "condition(...)")
+        out .= 1.0 # no event
+    end
     return nothing
 end
 
@@ -45,7 +109,9 @@ end
 # Read next time event from FMU and provide it to the integrator 
 function time_choice(c::FMU2Component, integrator, tStart, tStop)
 
-    @assert isContinuousTimeMode(c) "time_choice(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "time_choice(...)")
+        return nothing
+    end
 
     c.solution.evals_timechoice += 1
 
@@ -66,7 +132,9 @@ function time_choice(c::FMU2Component, integrator, tStart, tStop)
 end
 function time_choice(c::FMU3Instance, integrator, tStart, tStop)
 
-    @assert isContinuousTimeMode(c) "time_choice!(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "time_choice(...)")
+        return nothing
+    end
 
     c.solution.evals_timechoice += 1
 
@@ -110,13 +178,20 @@ function f(
     oldForce = c.force
     c.force = force
 
-    if c.fmu.isZeroState
-        c(; u = u, u_refs = u_refs, t = t)
-    else
-        c(; dx = dx, x = x, u = u, u_refs = u_refs, t = t)
+    isDiscarded = discarded(c) do
+        if c.fmu.isZeroState
+            c(; u = u, u_refs = u_refs, t = t)
+        else
+            c(; dx = dx, x = x, u = u, u_refs = u_refs, t = t)
+        end
     end
 
     c.force = oldForce
+
+    if isDiscarded
+        # the solver rejects the step and repeats it with a smaller step size
+        fill!(dx, NaN)
+    end
 
     return nothing
 end
@@ -178,7 +253,9 @@ end
 # save FMU values 
 function saveValues(c::FMUInstance, recordValues, x, t, integrator, inputFunction)
 
-    @assert isContinuousTimeMode(c) "saveValues(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "saveValues(...)")
+        return ntuple(_ -> NaN, length(recordValues))
+    end
 
     c.solution.evals_savevalues += 1
 
@@ -198,7 +275,9 @@ function saveEventIndicators(
     inputFunction,
 )
 
-    @assert isContinuousTimeMode(c) "saveEventIndicators(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "saveEventIndicators(...)")
+        return ntuple(_ -> NaN, length(recordEventIndicators))
+    end
 
     c.solution.evals_saveeventindicators += 1
 
@@ -213,7 +292,9 @@ end
 
 function saveEigenvalues(c::FMUInstance, x, t, integrator, inputFunction)
 
-    @assert isContinuousTimeMode(c) "saveEigenvalues(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "saveEigenvalues(...)")
+        return ntuple(_ -> NaN, 2 * length(x)) # real and imaginary parts
+    end
 
     c.solution.evals_saveeigenvalues += 1
 
@@ -246,7 +327,9 @@ function stepCompleted(
     tStop,
 )
 
-    @assert isContinuousTimeMode(c) "stepCompleted(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "stepCompleted(...)")
+        return nothing
+    end
 
     c.solution.evals_stepcompleted += 1
 
@@ -265,6 +348,10 @@ function stepCompleted(
         c._ptr_enterEventMode,
         c._ptr_terminateSimulation,
     )
+
+    if terminateOnFailure!(c, integrator, "stepCompleted(...)")
+        return nothing
+    end
 
     if isTrue(c.terminateSimulation)
         @error "stepCompleted(...): FMU requested termination!"
@@ -293,7 +380,9 @@ function stepCompleted(
     tStop,
 )
 
-    @assert isContinuousTimeMode(c) "stepCompleted(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "stepCompleted(...)")
+        return nothing
+    end
 
     c.solution.evals_stepcompleted += 1
 
@@ -312,6 +401,10 @@ function stepCompleted(
         c._ptr_enterEventMode,
         c._ptr_terminateSimulation,
     )
+
+    if terminateOnFailure!(c, integrator, "stepCompleted(...)")
+        return nothing
+    end
 
     if isTrue(c.terminateSimulation)
         @error "stepCompleted(...): FMU requested termination!"
@@ -332,7 +425,9 @@ end
 
 function affectFMU!(c::FMU2Component, integrator, idx, inputFunction)
 
-    @assert isContinuousTimeMode(c) "affectFMU!(...):\n" * ERR_MSG_CONT_TIME_MODE
+    if terminateOnFailure!(c, integrator, "affectFMU!(...)")
+        return nothing
+    end
 
     t = integrator.t
 
@@ -376,7 +471,9 @@ function affectFMU!(c::FMU2Component, integrator, idx, inputFunction)
 end
 function affectFMU!(c::FMU3Instance, integrator, idx, inputFunction)
 
-    @assert isContinuousTimeMode(c) "affectFMU!(...): Must be in continuous time mode!"
+    if terminateOnFailure!(c, integrator, "affectFMU!(...)")
+        return nothing
+    end
 
     t = integrator.t
 
